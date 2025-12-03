@@ -1,0 +1,223 @@
+version: 2.1
+
+orbs:
+  goreleaser: hubci/goreleaser@1.0.0
+  go: circleci/go@2.2.3
+  terraform: circleci/terraform@2.1.0
+  wait-for: cobli/wait-for@0.0.2
+
+parameters:
+  go-version:
+    type: enum
+    enum: ["1.22.7"]
+    default: "1.22.7"
+
+executors:
+  default:
+    docker:
+      - image: cimg/go:<< pipeline.parameters.go-version >>
+  vm:
+    machine:
+      image: ubuntu-2004:current
+    environment:
+      GOMODCACHE: /home/circleci/go/pkg/mod
+
+jobs:
+  build:
+    executor: default
+    steps:
+      - checkout
+      - go/load-mod-cache
+      - go/mod-download
+      - go/save-mod-cache
+      - run:
+          name: Build provider
+          command: make install
+
+  install-go-deps-vm:
+    executor: vm
+    steps:
+      - checkout
+      - go/install:
+          version: << pipeline.parameters.go-version >>
+      - go/load-mod-cache:
+          key: "v3"
+      - go/mod-download
+      - go/save-mod-cache:
+          key: "v3"
+
+  acceptance-tests:
+    parameters:
+      dokku-version:
+        type: string
+    environment:
+      DOKKU_SSH_HOST: "127.0.0.1"
+      DOKKU_SSH_PORT: 3022
+      DOKKU_SSH_CERT: "/home/circleci/project/dokku-ssh"
+      DOKKU_SSH_CERT_WITH_PASSPHRASE: "/home/circleci/project/dokku-ssh-with-passphrase"
+      TF_LOG: DEBUG
+      TF_LOG_PATH: terraform.log
+      TEST_RESULTS: /tmp/test-results
+    executor: vm
+    steps:
+      - checkout
+      - go/install:
+          version: << pipeline.parameters.go-version >>
+      - go/load-mod-cache:
+          key: "v3"
+      - terraform/install:
+          terraform_version: "1.1.5"
+      - run:
+          name: Install gotestsum
+          command: |
+            curl -sSL https://github.com/gotestyourself/gotestsum/releases/download/v1.7.0/gotestsum_1.7.0_linux_amd64.tar.gz | \
+            sudo tar -zx -C /usr/bin gotestsum
+      - run:
+          name: Create test results dir
+          command: mkdir -p $TEST_RESULTS 
+      - run:
+          name: Pull dokku image
+          command: |
+            sudo docker pull dokku/dokku:<< parameters.dokku-version >>
+      - run:
+          name: Pull other images used in testing
+          command: |
+            sudo docker pull circleci/postgres:9.6.16-alpine-ram
+            sudo docker pull circleci/redis:6.2.5
+            sudo docker pull mysql:5.7.36
+      - run:
+          name: Start dokku container
+          # The /var/lib/dokku/services/:/var/lib/dokku/services/ volume
+          # seems necessary to stop issues with syncing service data - clickhouse
+          # in particular wouldn't even start
+          command: |
+            sudo docker container run \
+              --env DOKKU_HOSTNAME=dokku.me \
+              --name dokku \
+              --publish 3022:22 \
+              --publish 8080:80 \
+              --publish 8443:443 \
+              --volume /var/lib/dokku:/mnt/dokku \
+              --volume /var/lib/dokku/services/:/var/lib/dokku/services/ \
+              --volume /var/run/docker.sock:/var/run/docker.sock \
+              -d \
+              dokku/dokku:<< parameters.dokku-version >>
+      - run:
+          name: Setup SSH key with container
+          command: |
+            ssh-keygen -t rsa -N "" -f dokku-ssh
+            sudo docker cp dokku-ssh.pub dokku:/tmp/dokku-ssh.pub
+            sudo docker exec dokku dokku ssh-keys:add dokku dokku-ssh.pub
+            # need one with a passphrase too
+            ssh-keygen -t rsa -N "foobar" -f dokku-ssh-with-passphrase
+            sudo docker cp dokku-ssh-with-passphrase.pub dokku:/tmp/dokku-ssh-with-passphrase.pub
+            sudo docker exec dokku dokku ssh-keys:add dokku-passphrase dokku-ssh-with-passphrase.pub
+      - wait-for/sh-command:
+          timeout: 300
+          sh-command: ssh -i dokku-ssh dokku@127.0.0.1 -p 3022
+      - run:
+          name: Install dokku plugins
+          command: |
+            sudo docker exec dokku sudo dokku plugin:install https://github.com/dokku/dokku-postgres.git postgres
+            sudo docker exec dokku sudo dokku plugin:install https://github.com/dokku/dokku-redis.git redis
+            sudo docker exec dokku sudo dokku plugin:install https://github.com/dokku/dokku-mysql.git mysql
+            sudo docker exec dokku sudo dokku plugin:install https://github.com/dokku/dokku-clickhouse.git clickhouse
+      - run:
+          name: Run acceptance tests
+          command: make testacc-ci
+          no_output_timeout: 1h
+      - store_artifacts:
+          path: terraform.log
+      - store_artifacts: # upload test summary for display in Artifacts
+          path: /tmp/test-results
+          destination: raw-test-output
+      - store_test_results: # upload test results for display in Test Summary
+          path: /tmp/test-results
+
+  build-docs:
+    docker:
+      - image: cimg/go:1.23
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Install tfplugindocs
+          command: go install github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs@latest
+      - run:
+          name: Generate docs
+          command: tfplugindocs generate --provider-name terraform-provider-dokku
+      - persist_to_workspace:
+          root: .
+          paths:
+            - docs/
+
+  release:
+    parameters:
+      dry-run:
+        type: boolean
+        default: true
+    executor: default
+    resource_class: large
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - run:
+          name: Import signing key
+          command: |
+            echo $OSS_SIGNING_KEY | base64 --decode | gpg --batch --no-tty --import --yes
+            touch /tmp/.circleci-gpg-setup
+            echo $OSS_SIGNING_PASS | gpg -a --detach-sign --passphrase-fd 0 --pinentry-mode loopback /tmp/.circleci-gpg-setup
+      - goreleaser/install:
+          version: "2.6.1"
+      - when:
+          condition: << parameters.dry-run >>
+          steps:
+          - run:
+              command: goreleaser --release-notes=changes/<< pipeline.git.tag >>.md --skip=publish
+              no_output_timeout: 30m
+      - unless:
+          condition: << parameters.dry-run >>
+          steps:
+          - run:
+              command: goreleaser --release-notes=changes/<< pipeline.git.tag >>.md
+              no_output_timeout: 30m
+
+workflows:
+  build:
+    jobs:
+      - build
+      - install-go-deps-vm
+
+      - acceptance-tests:
+          matrix:
+            parameters:
+              dokku-version:
+                # - "0.30.11"
+                # - "0.31.5"
+                # - "0.32.4"
+                # - "0.33.9"
+                # - "0.34.9"
+                # - "0.35.20"
+                - "0.36.11"
+          requires:
+            - build
+            - install-go-deps-vm
+
+      - build-docs:
+          requires:
+            - build
+
+      # - release:
+      #     dry-run: false
+      #     context:
+      #       - github-release
+      #       - oss-signing-key
+      #     filters:
+      #       tags:
+      #         only: /^v.*/
+      #       branches:
+      #         ignore:
+      #           - /.*/
+
+# VS Code Extension Version: 1.5.1
